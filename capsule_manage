@@ -1,0 +1,183 @@
+import json
+import os
+from datetime import date, datetime
+
+DATE_FORMAT = "%d-%m-%Y"
+
+
+def parse_dd_mm_yyyy(date_str: str) -> date:
+    """Parse a date string strictly in DD-MM-YYYY format into a datetime.date object."""
+    cleaned = date_str.strip()
+    try:
+        dt = datetime.strptime(cleaned, DATE_FORMAT)
+        if dt.strftime(DATE_FORMAT) != cleaned:
+            raise ValueError("Date must match DD-MM-YYYY format.")
+        return dt.date()
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid date '{date_str}'. Please enter a valid date in DD-MM-YYYY format."
+        ) from exc
+
+
+class Capsule:
+    """Represents a digital time capsule with a title, message, and unlock date."""
+
+    def __init__(self, title: str, message: str, unlock_date: date):
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Title cannot be empty.")
+
+        clean_message = message.strip()
+        if not clean_message:
+            raise ValueError("Message cannot be empty.")
+
+        if isinstance(unlock_date, datetime):
+            parsed_date = unlock_date.date()
+        elif isinstance(unlock_date, date):
+            parsed_date = unlock_date
+        elif isinstance(unlock_date, str):
+            parsed_date = parse_dd_mm_yyyy(unlock_date)
+        else:
+            raise ValueError("Unlock date must be a valid date in DD-MM-YYYY format.")
+
+        self.title = clean_title
+        self.message = clean_message
+        self.unlock_date = parsed_date
+
+    def is_ready(self, today: date | None = None) -> bool:
+        """Return True on or after the capsule's unlock date."""
+        current_day = today or date.today()
+        return current_day >= self.unlock_date
+
+    def status(self, today: date | None = None) -> str:
+        """Return 'Ready' or 'Locked' based on the current date."""
+        return "Ready" if self.is_ready(today) else "Locked"
+
+    def days_remaining(self, today: date | None = None) -> int:
+        """Return number of days remaining until unlock_date (0 if ready)."""
+        current_day = today or date.today()
+        diff = (self.unlock_date - current_day).days
+        return max(0, diff)
+
+    def unlock_date_str(self) -> str:
+        return self.unlock_date.strftime(DATE_FORMAT)
+
+    def to_dict(self) -> dict:
+        return {
+            "title": self.title,
+            "message": self.message,
+            "unlock_date": self.unlock_date_str(),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "Capsule":
+        if not isinstance(data, dict):
+            raise ValueError("Capsule record must be a dictionary.")
+        title = str(data.get("title", "")).strip()
+        message = str(data.get("message", "")).strip()
+        raw_date = str(data.get("unlock_date", "")).strip()
+        parsed_date = parse_dd_mm_yyyy(raw_date)
+        return cls(title=title, message=message, unlock_date=parsed_date)
+
+
+class TimeCapsuleManager:
+    """Manages a list of Capsule objects and persists them to a file."""
+
+    def __init__(self, storage_file: str = "capsules.json"):
+        self.storage_file = storage_file.strip() or "capsules.json"
+        self.capsules: list[Capsule] = []
+        self.load_capsules()
+
+    def load_capsules(self) -> None:
+        if not os.path.exists(self.storage_file):
+            self.capsules = []
+            return
+
+        try:
+            with open(self.storage_file, "r", encoding="utf-8") as f:
+                raw_data = json.load(f)
+
+            if not isinstance(raw_data, list):
+                raise ValueError("Storage file must contain a list of capsule objects.")
+
+            loaded: list[Capsule] = []
+            seen_titles: set[str] = set()
+            for item in raw_data:
+                cap = Capsule.from_dict(item)
+                key = cap.title.lower()
+                if key in seen_titles:
+                    raise ValueError(f"Duplicate capsule title found in file: '{cap.title}'")
+                seen_titles.add(key)
+                loaded.append(cap)
+
+            self.capsules = loaded
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Corrupted or invalid file format in '{self.storage_file}'."
+            ) from exc
+        except Exception as exc:
+            raise RuntimeError(
+                f"Could not load capsules from '{self.storage_file}': {exc}"
+            ) from exc
+
+    def save_capsules(self) -> str:
+        parent_dir = os.path.dirname(os.path.abspath(self.storage_file))
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        payload = [cap.to_dict() for cap in self.capsules]
+        with open(self.storage_file, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+        return self.storage_file
+
+    def title_exists(self, title: str) -> bool:
+        target = title.strip().lower()
+        return any(cap.title.lower() == target for cap in self.capsules)
+
+    def create_capsule(
+        self,
+        title: str,
+        message: str,
+        unlock_date_input: str | date,
+        today: date | None = None,
+    ) -> Capsule:
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Title cannot be empty.")
+
+        if self.title_exists(clean_title):
+            raise ValueError(f"A capsule with title '{clean_title}' already exists.")
+
+        if isinstance(unlock_date_input, str):
+            parsed_date = parse_dd_mm_yyyy(unlock_date_input)
+        elif isinstance(unlock_date_input, datetime):
+            parsed_date = unlock_date_input.date()
+        elif isinstance(unlock_date_input, date):
+            parsed_date = unlock_date_input
+        else:
+            raise ValueError("Unlock date must be in DD-MM-YYYY format.")
+
+        current_day = today or date.today()
+        if parsed_date < current_day:
+            raise ValueError(
+                f"Unlock date ({parsed_date.strftime(DATE_FORMAT)}) cannot be in the past."
+            )
+
+        capsule = Capsule(title=clean_title, message=message, unlock_date=parsed_date)
+        self.capsules.append(capsule)
+        return capsule
+
+    def find_capsule_by_title(self, title: str) -> Capsule | None:
+        target = title.strip().lower()
+        for cap in self.capsules:
+            if cap.title.lower() == target:
+                return cap
+        return None
+
+    def next_locked_capsule(self, today: date | None = None) -> Capsule | None:
+        current_day = today or date.today()
+        locked = [cap for cap in self.capsules if not cap.is_ready(current_day)]
+        if not locked:
+            return None
+        locked.sort(key=lambda cap: (cap.unlock_date, cap.title.lower()))
+        return locked[0]
